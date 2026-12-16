@@ -1,0 +1,211 @@
+/* Personal Design System (C1 — AI2 OKLCH Desaturated + Bold Manrope + IBM Plex Mono)
+ * Shared tokens & base primitives for project websites, HTML slides, and Gradio/web demos.
+ */
+
+:root {
+  /* Light canvas (90%) */
+  --bg: #F8F7F4;
+  --surface: #F1EFEA;
+  --line: #DDDAD2;
+  --ink: #0C2E32;
+  --muted: #526568;
+
+  /* Brand & focus accents (9% / 1%) */
+  --primary: #104E54;
+  --accent: #B84A76;
+
+  /* Dark showcase band (3D videos, point clouds, dark slides) */
+  --dark-bg: #0B2528;
+  --dark-surface: #113034;
+  --dark-ink: #F5F4F0;
+  --dark-muted: #92ACB0;
+  --dark-line: #284A4E;
+
+  /* Typography — Bold preference (Apple Bold Text feel) */
+  --font-sans: 'Manrope', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Layout */
+  --max-w: 1040px;
+  --radius: 2px;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-weight: 500;
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+.container {
+  max-width: var(--max-w);
+  margin: 0 auto;
+  padding: 0 28px;
+}
+
+/* Typography */
+h1, h2, h3 {
+  margin: 0;
+  font-family: var(--font-sans);
+  color: var(--ink);
+}
+
+h1 {
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.08;
+}
+
+h2 {
+  font-weight: 700;
+  font-size: 1.75rem;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+h3 {
+  font-weight: 600;
+  font-size: 1.15rem;
+  letter-spacing: -0.01em;
+}
+
+/* Underlined text links — NO pill buttons */
+.links-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 28px;
+  align-items: center;
+}
+
+.text-link {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: 1rem;
+  color: var(--ink);
+  text-decoration: none;
+  padding-bottom: 4px;
+  border-bottom: 1.5px solid var(--line);
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.text-link:hover {
+  color: var(--primary);
+  border-bottom-color: var(--primary);
+}
+
+.text-link.primary {
+  color: var(--primary);
+  border-bottom: 2px solid var(--accent);
+}
+
+.text-link.primary:hover {
+  color: var(--accent);
+}
+
+/* Dark showcase band (3D videos / point clouds) */
+.dark-band {
+  background: var(--dark-bg);
+  color: var(--dark-ink);
+  padding: 72px 0;
+}
+
+.dark-band h2, .dark-band h3 {
+  color: var(--dark-ink);
+}
+
+.dark-band .eyebrow {
+  color: var(--accent);
+}
+
+.dark-band .muted {
+  color: var(--dark-muted);
+}
+
+/* LaTeX booktabs table — zero vertical lines, zero zebra stripes */
+table.booktabs {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94rem;
+  font-variant-numeric: tabular-nums;
+  border-top: 2px solid var(--ink);
+  border-bottom: 2px solid var(--ink);
+}
+
+table.booktabs th {
+  text-align: left;
+  font-weight: 600;
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+
+table.booktabs td {
+  padding: 10px 12px;
+  color: var(--muted);
+}
+
+table.booktabs th.num, table.booktabs td.num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-weight: 500;
+}
+
+table.booktabs tr.ours td {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+table.booktabs tr.ours td.best {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+table.booktabs tr.ours td.teal {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+table.booktabs tr.sep td {
+  border-top: 1px solid var(--line);
+}
+
+/* Figure framing */
+.fig-frame {
+  border: 1px solid var(--line);
+  background: #FFFFFF;
+  display: block;
+}
+
+.dark-band .fig-frame {
+  border-color: var(--dark-line);
+  background: #061618;
+}
+
+pre, code {
+  font-family: var(--font-mono);
+  font-weight: 500;
+}
+
+pre.code-block {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  padding: 18px 20px;
+  overflow-x: auto;
+  font-size: 0.86rem;
+  line-height: 1.6;
+  color: var(--ink);
+}
