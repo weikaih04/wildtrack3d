@@ -1,0 +1,14 @@
+{
+  "sam3": {
+    "path": "third_party/sam3",
+    "url": "https://github.com/weikaih04/sam3_for_wildtrack3d.git",
+    "commit": "311fe7ed4c74156a2ab81504422564b548886fb3",
+    "patches": []
+  },
+  "lingbot_depth": {
+    "path": "third_party/lingbot_depth",
+    "url": "https://github.com/Robbyant/lingbot-depth.git",
+    "commit": "ff29de5bf433d1b1519cd851da00bc652668964a",
+    "patches": []
+  }
+}

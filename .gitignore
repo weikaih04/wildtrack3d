@@ -1,0 +1,12 @@
+ckpt/
+__pycache__/
+*.pyc
+vis4d-workspace/
+
+# Local-only data + pretrained (users bring their own)
+/data/
+pretrained/
+/outputs/
+
+# Optional MoGe submodule location (see README installation)
+third_party/moge/

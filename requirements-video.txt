@@ -1,0 +1,34 @@
+# Pins of the validated runtime (Python 3.11, torch 2.8 with CUDA 12.8 wheels): training, evaluation and inference
+# of the released model. Install together with requirements.txt (README.md -> Installation).
+# vis4d 1.0.0 is installed with --no-deps (its metadata asks for numpy<2 and pydantic<2; it runs with the versions
+# below); its runtime dependencies are listed here.
+torch==2.8.0
+torchvision==0.23.0
+lightning==2.5.5
+numpy==2.3.2
+Pillow==11.0.0
+av==15.0.0
+h5py==3.16.0
+ml_collections==1.1.0
+pycocotools==2.0.10
+scipy==1.16.1
+shapely==2.2.0
+PyYAML
+# vis4d runtime dependencies
+absl-py==2.3.1
+appdirs==1.4.4
+cloudpickle==3.1.3
+devtools==0.13.0
+jsonargparse[signatures]==4.53.0
+pandas==2.3.1
+plyfile==1.1.5
+pydantic==2.11.7
+tensorboard==2.21.0
+termcolor==3.3.0
+terminaltables==3.1.10
+utm==0.9.0
+# third_party/sam3 runtime dependencies
+hydra-core==1.3.8
+psutil==7.0.0
+tabulate==0.10.0
+tensordict==0.14.3

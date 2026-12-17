@@ -1,0 +1,205 @@
+diff --git a/sam3/model/box_ops.py b/sam3/model/box_ops.py
+index 59f52e0..365a73c 100644
+--- a/sam3/model/box_ops.py
++++ b/sam3/model/box_ops.py
+@@ -217,3 +217,14 @@ def box_xywh_inter_union(
+     union = area1 + area2 - inter
+ 
+     return inter, union
++
++
++def matched_box_regression_terms(boxes_cxcywh, targets_cxcywh, boxes_xyxy, targets_xyxy):
++    """Unreduced matched-box losses shared by detection and identity tracking.
++
++    Callers select valid targets and own matching, normalization and weighting.
++    Keeping the coordinate-wise L1 tensor preserves the detector's reduction.
++    """
++    l1 = torch.nn.functional.l1_loss(boxes_cxcywh, targets_cxcywh, reduction="none")
++    giou = 1 - fast_diag_generalized_box_iou(boxes_xyxy, targets_xyxy)
++    return l1, giou
+diff --git a/sam3/model/sam3_image.py b/sam3/model/sam3_image.py
+index ecd5c00..77b1f38 100644
+--- a/sam3/model/sam3_image.py
++++ b/sam3/model/sam3_image.py
+@@ -312,6 +312,10 @@ class Sam3Image(torch.nn.Module):
+         num_o2m = hs.size(2) - num_o2o
+         assert num_o2m == (num_o2o if apply_dac else 0)
+         out["queries"] = hs[-1][:, :num_o2o]  # remove o2m queries if there are any
++        if self.training and getattr(self, "export_auxiliary_queries", False):
++            # Optional WildDet integration: expose native intermediate queries.
++            # Scores, reference updates and detector matching are unchanged.
++            _update_out(out, "queries", hs[:, :, :num_o2o], update_aux=True)
+         # Add O2M queries for 3D head (SAM3_3D extension)
+         if num_o2m > 0 and self.training:
+             out["queries_o2m"] = hs[-1][:, num_o2o:]
+diff --git a/sam3/sam/transformer.py b/sam3/sam/transformer.py
+index 6716c54..2430e62 100644
+--- a/sam3/sam/transformer.py
++++ b/sam3/sam/transformer.py
+@@ -65,7 +65,8 @@ class TwoWayTransformer(nn.Module):
+         image_embedding: Tensor,
+         image_pe: Tensor,
+         point_embedding: Tensor,
+-    ) -> Tuple[Tensor, Tensor]:
++        return_intermediate: bool = False,
++    ):
+         """
+         Args:
+           image_embedding (torch.Tensor): image to attend to. Should be shape
+@@ -89,6 +90,7 @@ class TwoWayTransformer(nn.Module):
+         keys = image_embedding
+ 
+         # Apply transformer blocks and final layernorm
++        intermediate = []
+         for layer in self.layers:
+             queries, keys = layer(
+                 queries=queries,
+@@ -97,6 +99,9 @@ class TwoWayTransformer(nn.Module):
+                 key_pe=image_pe,
+             )
+ 
++            if return_intermediate:
++                intermediate.append(queries)
++
+         # Apply the final attention layer from the points to the image
+         q = queries + point_embedding
+         k = keys + image_pe
+@@ -104,6 +109,10 @@ class TwoWayTransformer(nn.Module):
+         queries = queries + attn_out
+         queries = self.norm_final_attn(queries)
+ 
++        if return_intermediate:
++            # The final stage includes the existing final attention and norm.
++            # Do not supervise the pre-final-attention state a second time.
++            return queries, keys, intermediate[:-1] + [queries]
+         return queries, keys
+ 
+ 
+diff --git a/sam3/train/loss/loss_fns.py b/sam3/train/loss/loss_fns.py
+index ce7a677..c6e11e1 100644
+--- a/sam3/train/loss/loss_fns.py
++++ b/sam3/train/loss/loss_fns.py
+@@ -560,14 +560,11 @@ class Boxes(LossWithWeights):
+             else targets["boxes_xyxy"][indices[2]]
+         )
+ 
+-        loss_bbox = F.l1_loss(src_boxes, target_boxes, reduction="none")
+-
++        loss_bbox, loss_giou = box_ops.matched_box_regression_terms(
++            src_boxes, target_boxes, src_boxes_xyxy, target_boxes_giou
++        )
+         losses = {}
+         losses["loss_bbox"] = loss_bbox.sum() / num_boxes
+-
+-        loss_giou = 1 - box_ops.fast_diag_generalized_box_iou(
+-            src_boxes_xyxy, target_boxes_giou
+-        )
+         losses["loss_giou"] = loss_giou.sum() / num_boxes
+         return losses
+ 
+diff --git a/training/model/box_tracking/modules.py b/training/model/box_tracking/modules.py
+index 3128bf1..a13efa2 100644
+--- a/training/model/box_tracking/modules.py
++++ b/training/model/box_tracking/modules.py
+@@ -25,14 +25,27 @@ class MultiplexBoxDecoder(nn.Module):
+         self.quality_head = deepcopy(d.iou_prediction_head).requires_grad_(False)
+         self.box_head = MLP(d.transformer_dim, d.transformer_dim, 4, 3)
+ 
+-    def forward(self, features, image_pe, slot_embeddings, reference_boxes=None):
++    def forward(self, features, image_pe, slot_embeddings, reference_boxes=None, return_intermediate=False):
+         b = features.shape[0]
+         m = self.multiplex_count
+         objects = self.object_tokens.weight.reshape(1, m, self.tokens_per_object, -1)
+         objects = objects + slot_embeddings.unsqueeze(2)
+         attributes = torch.cat((self.obj_score_token.weight, self.iou_token.weight), 0)
+         tokens = torch.cat((attributes.unsqueeze(0).expand(b, -1, -1), objects.flatten(1, 2)), 1)
+-        hs, _ = self.transformer(features, image_pe.expand(b, -1, -1, -1), tokens)
++        if return_intermediate:
++            hs, _, stages = self.transformer(features, image_pe.expand(b, -1, -1, -1),
++                                              tokens, return_intermediate=True)
++        else:
++            hs, _ = self.transformer(features, image_pe.expand(b, -1, -1, -1), tokens)
++            stages = None
++        result = self.predict_tokens(hs, reference_boxes)
++        if stages is not None:
++            result['aux_outputs'] = [self.predict_tokens(h, reference_boxes) for h in stages[:-1]]
++        return result
++
++    def predict_tokens(self, hs, reference_boxes=None):
++        """The same prediction functions serve final and auxiliary decoder stages."""
++        b, m = hs.shape[0], self.multiplex_count
+         # Released propagation path selects the best predicted-IoU hypothesis token.
+         candidates = hs[:, 2*m:].reshape(b, m, self.tokens_per_object, -1)
+         quality_scores = self.quality_head(hs[:, m:2*m]).reshape(b, m, self.tokens_per_object)
+diff --git a/training/model/box_tracking/tracker.py b/training/model/box_tracking/tracker.py
+index 7ed448d..68b5eaf 100644
+--- a/training/model/box_tracking/tracker.py
++++ b/training/model/box_tracking/tracker.py
+@@ -133,7 +133,7 @@ class MultiplexBoxTracker(nn.Module):
+             return mux.mux(boxes.float())
+ 
+     def step_features(self, image, pos, state, initial_boxes=None, memory_boxes=None,
+-                      memory_presence=None):
++                      memory_presence=None, return_intermediate=False):
+         """One recurrent step. memory_* overrides are training-only warm-up inputs."""
+         mux = state.mux
+         first = state.frame_idx == 0
+@@ -153,6 +153,7 @@ class MultiplexBoxTracker(nn.Module):
+             initial_memory, _ = self.memory_encoder(image, self._mux_boxes(mux, initial_boxes), valid, valid, valid)
+             features = features + initial_memory
+         pe = self.image_pe_layer(image.shape[-2:]).unsqueeze(0).to(features.dtype)
++        decoder_kwargs = {"return_intermediate": True} if return_intermediate else {}
+         if self.box_variant == "detector_rect_v3":
+             from sam3.model.box_ops import box_xyxy_to_cxcywh
+             if first:
+@@ -160,9 +161,9 @@ class MultiplexBoxTracker(nn.Module):
+             refs = self._mux_boxes(mux, state.reference_boxes)
+             # Padded slots use a neutral anchor, never a valid target/reference.
+             refs = refs*valid[..., None]+.5*(1-valid[..., None])
+-            out = self.decoder(features, pe, extra, reference_boxes=refs)
++            out = self.decoder(features, pe, extra, reference_boxes=refs, **decoder_kwargs)
+         else:
+-            out = self.decoder(features, pe, extra)
++            out = self.decoder(features, pe, extra, **decoder_kwargs)
+         with torch.autocast(image.device.type, enabled=False):
+             boxes = mux.demux(out['boxes'].float())
+         logits = mux.demux(out['object_score_logits'])
+@@ -193,8 +194,16 @@ class MultiplexBoxTracker(nn.Module):
+         if len(state.entries) > keep:
+             state.entries = state.entries[:1] + state.entries[-(keep-1):]
+         state.frame_idx += 1
+-        return dict(boxes=boxes, object_score_logits=logits, memory=memory, obj_ptr=ptr,
+-                    is_initial=first)
++        with torch.autocast(image.device.type, enabled=False):
++            result = dict(boxes=boxes, object_score_logits=logits, memory=memory, obj_ptr=ptr,
++                          is_initial=first, queries=mux.demux(out['tokens'].float()))
++            if return_intermediate:
++                result['aux_outputs'] = [dict(boxes=mux.demux(stage['boxes'].float()),
++                    queries=mux.demux(stage['tokens'].float()),
++                    object_score_logits=mux.demux(stage['object_score_logits'].float()))
++                    for stage in out['aux_outputs']]
++
++        return result
+ 
+     @torch.no_grad()
+     def track(self, images, initial_boxes, object_ids=None):
+diff --git a/training/model/sam3_multiplex_train.py b/training/model/sam3_multiplex_train.py
+index 567188a..bb66595 100644
+--- a/training/model/sam3_multiplex_train.py
++++ b/training/model/sam3_multiplex_train.py
+@@ -758,6 +758,7 @@ def _build_multiplex_tri_backbone(
+     use_rope_real: bool = False,
+ ):
+     """TriHead vision backbone — resolution-aware version of _create_multiplex_tri_backbone."""
++    from sam3.model_builder import _get_use_act_checkpoint
+     position_encoding = PositionEmbeddingSine(
+         num_pos_feats=256,
+         normalize=True,
+@@ -792,6 +793,7 @@ def _build_multiplex_tri_backbone(
+         compile_mode=compile_mode,
+         use_fa3=use_fa3,
+         use_rope_real=use_rope_real,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+     )
+     tri_neck = Sam3TriViTDetNeck(
+         trunk=vit_backbone,

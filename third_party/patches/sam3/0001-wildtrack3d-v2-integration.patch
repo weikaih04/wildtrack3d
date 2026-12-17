@@ -1,0 +1,860 @@
+diff --git a/sam3/model/box_ops.py b/sam3/model/box_ops.py
+index 59f52e0..365a73c 100644
+--- a/sam3/model/box_ops.py
++++ b/sam3/model/box_ops.py
+@@ -217,3 +217,14 @@ def box_xywh_inter_union(
+     union = area1 + area2 - inter
+ 
+     return inter, union
++
++
++def matched_box_regression_terms(boxes_cxcywh, targets_cxcywh, boxes_xyxy, targets_xyxy):
++    """Unreduced matched-box losses shared by detection and identity tracking.
++
++    Callers select valid targets and own matching, normalization and weighting.
++    Keeping the coordinate-wise L1 tensor preserves the detector's reduction.
++    """
++    l1 = torch.nn.functional.l1_loss(boxes_cxcywh, targets_cxcywh, reduction="none")
++    giou = 1 - fast_diag_generalized_box_iou(boxes_xyxy, targets_xyxy)
++    return l1, giou
+diff --git a/sam3/model/decoder.py b/sam3/model/decoder.py
+index 2982244..67c6af2 100644
+--- a/sam3/model/decoder.py
++++ b/sam3/model/decoder.py
+@@ -75,8 +75,8 @@ class TransformerDecoderLayer(nn.Module):
+     def forward_ffn(self, tgt):
+         with torch.amp.autocast(device_type="cuda", enabled=False):
+             tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
+-        tgt = tgt + self.dropout4(tgt2)
+-        tgt = self.norm3(tgt)
++            tgt = tgt.float() + self.dropout4(tgt2)
++            tgt = self.norm3(tgt)
+         return tgt
+ 
+     def forward(
+@@ -280,7 +280,8 @@ class TransformerDecoder(nn.Module):
+             if resolution is not None and stride is not None:
+                 feat_size = resolution // stride
+                 coords_h, coords_w = self._get_coords(
+-                    feat_size, feat_size, device="cuda"
++                    feat_size, feat_size,
++                    device="cuda" if torch.cuda.is_available() else "cpu",
+                 )
+                 self.compilable_cord_cache = (coords_h, coords_w)
+                 self.compilable_stored_size = (feat_size, feat_size)
+diff --git a/sam3/model/encoder.py b/sam3/model/encoder.py
+index d825df4..c40ad77 100644
+--- a/sam3/model/encoder.py
++++ b/sam3/model/encoder.py
+@@ -438,8 +438,9 @@ class TransformerEncoder(nn.Module):
+             layer_kwargs["tgt"] = output
+             layer_kwargs["tgt_key_padding_mask"] = key_padding_masks_flatten
+ 
+-            if self.training:
+-                assert self.use_act_checkpoint, "activation ckpt not enabled in encoder"
++            # Allow disabling activation checkpointing for profiling
++            # if self.training:
++            #     assert self.use_act_checkpoint, "activation ckpt not enabled in encoder"
+             if encoder_extra_kwargs is not None:
+                 layer_kwargs.update(encoder_extra_kwargs)
+             output = activation_ckpt_wrapper(layer)(
+diff --git a/sam3/model/model_misc.py b/sam3/model/model_misc.py
+index 6c01ab3..f3f25ed 100644
+--- a/sam3/model/model_misc.py
++++ b/sam3/model/model_misc.py
+@@ -29,12 +29,14 @@ except ImportError:
+ def inverse_sigmoid(x, eps=1e-3):
+     """
+     The inverse function for sigmoid activation function.
+-    Note: It might face numberical issues with fp16 small eps.
++    Compute in fp32 to avoid numerical issues with bf16/fp16.
+     """
++    input_dtype = x.dtype
++    x = x.float()
+     x = x.clamp(min=0, max=1)
+     x1 = x.clamp(min=eps)
+     x2 = (1 - x).clamp(min=eps)
+-    return torch.log(x1 / x2)
++    return torch.log(x1 / x2).to(input_dtype)
+ 
+ 
+ def get_sdpa_settings():
+diff --git a/sam3/model/multiplex_mask_decoder.py b/sam3/model/multiplex_mask_decoder.py
+index c584675..f33bb48 100644
+--- a/sam3/model/multiplex_mask_decoder.py
++++ b/sam3/model/multiplex_mask_decoder.py
+@@ -153,6 +153,7 @@ class MultiplexMaskDecoder(nn.Module):
+         multimask_output: bool,
+         high_res_features: Optional[List[torch.Tensor]] = None,
+         extra_per_object_embeddings: Optional[torch.Tensor] = None,
++        return_intermediate: bool = False,
+     ) -> dict[str, torch.Tensor]:
+         """
+         Predict masks given image and prompt embeddings.
+@@ -183,6 +184,7 @@ class MultiplexMaskDecoder(nn.Module):
+             image_pe=image_pe,
+             high_res_features=high_res_features,
+             extra_per_object_embeddings=extra_per_object_embeddings,
++            return_intermediate=return_intermediate,
+         )
+ 
+         masks = out["masks"]  # [B, M, (self.num_mask_token_per_object), H, W]
+@@ -221,6 +223,12 @@ class MultiplexMaskDecoder(nn.Module):
+         out["masks"] = masks
+         out["iou_pred"] = iou_pred
+         out["sam_tokens_out"] = sam_tokens_out
++        if return_intermediate:
++            for stage in out["aux_outputs"]:
++                candidates = stage.pop("mask_tokens_out")
++                stage["sam_tokens_out"] = (
++                    candidates if self.multimask_outputs_only else candidates[:, :, 1:]
++                ) if multimask_output and self.use_multimask_token_for_obj_ptr else candidates[:, :, 0:1]
+ 
+         if multimask_output:
+             assert (
+@@ -251,6 +259,7 @@ class MultiplexMaskDecoder(nn.Module):
+         extra_per_object_embeddings: Optional[
+             torch.Tensor
+         ] = None,  # num_buckets, multiplex_count, C
++        return_intermediate: bool = False,
+     ) -> dict[str, torch.Tensor]:
+         """Predicts masks. See 'forward' for more details."""
+         # Concatenate output tokens
+@@ -285,7 +294,11 @@ class MultiplexMaskDecoder(nn.Module):
+         b, c, h, w = src.shape
+ 
+         # Run the transformer
+-        hs, src = self.transformer(src, pos_src, tokens)
++        stages = []
++        if return_intermediate:
++            hs, src, stages = self.transformer(src, pos_src, tokens, return_intermediate=True)
++        else:
++            hs, src = self.transformer(src, pos_src, tokens)
+ 
+         # Parse transformer outputs based on token sharing configuration
+         if self.decode_mask_attribute_with_shared_tokens:
+@@ -379,6 +392,19 @@ class MultiplexMaskDecoder(nn.Module):
+             "mask_tokens_out": mask_tokens_out,
+             "object_score_logits": object_score_logits,
+         }
++        if return_intermediate:
++            start = 0 if self.decode_mask_attribute_with_shared_tokens else (
++                self.multiplex_count * (1 + int(self.pred_obj_scores)))
++            outputs["aux_outputs"] = []
++            for stage in stages[:-1]:
++                candidates = stage[:, start:start+self.num_mask_tokens].reshape(
++                    B, self.multiplex_count, 1 if self.decode_mask_with_shared_tokens else
++                    self.num_mask_output_per_object, -1)
++                score_tokens = candidates if self.decode_mask_attribute_with_shared_tokens else stage[:, :self.multiplex_count]
++                scores = self.pred_obj_score_head(score_tokens) if self.pred_obj_scores else torch.ones_like(object_score_logits)*10
++                if self.decode_mask_attribute_with_shared_tokens:
++                    scores = scores.sum(2) if not self.decode_mask_with_shared_tokens else scores[:, :, 0]
++                outputs["aux_outputs"].append(dict(mask_tokens_out=candidates, object_score_logits=scores))
+ 
+         return outputs
+ 
+diff --git a/sam3/model/sam3_image.py b/sam3/model/sam3_image.py
+index 9371432..77b1f38 100644
+--- a/sam3/model/sam3_image.py
++++ b/sam3/model/sam3_image.py
+@@ -312,6 +312,13 @@ class Sam3Image(torch.nn.Module):
+         num_o2m = hs.size(2) - num_o2o
+         assert num_o2m == (num_o2o if apply_dac else 0)
+         out["queries"] = hs[-1][:, :num_o2o]  # remove o2m queries if there are any
++        if self.training and getattr(self, "export_auxiliary_queries", False):
++            # Optional WildDet integration: expose native intermediate queries.
++            # Scores, reference updates and detector matching are unchanged.
++            _update_out(out, "queries", hs[:, :, :num_o2o], update_aux=True)
++        # Add O2M queries for 3D head (SAM3_3D extension)
++        if num_o2m > 0 and self.training:
++            out["queries_o2m"] = hs[-1][:, num_o2o:]
+         # score prediction
+         if self.use_dot_prod_scoring:
+             dot_prod_scoring_head = self.dot_prod_scoring
+diff --git a/sam3/model/video_tracking_multiplex.py b/sam3/model/video_tracking_multiplex.py
+index d6066a9..547f0c5 100644
+--- a/sam3/model/video_tracking_multiplex.py
++++ b/sam3/model/video_tracking_multiplex.py
+@@ -533,8 +533,11 @@ class VideoTrackingMultiplex(nn.Module):
+             return torch.zeros(len(rel_pos_list), self.mem_dim, device=device)
+ 
+         t_diff_max = max_abs_pos - 1 if max_abs_pos is not None else 1
++        positions = torch.tensor(rel_pos_list)
++        if device.type == "cuda":
++            positions = positions.pin_memory()
+         pos_enc = (
+-            torch.tensor(rel_pos_list).pin_memory().to(device=device, non_blocking=True)
++            positions.to(device=device, non_blocking=True)
+             / t_diff_max
+         )
+         if self.sincos_tpos_enc:
+@@ -708,6 +711,9 @@ class VideoTrackingMultiplex(nn.Module):
+         assert backbone_features.size(3) == self.sam_image_embedding_size
+ 
+         is_interactive = point_inputs is not None or mask_inputs is not None
++        export_auxiliary = bool(getattr(self, "export_auxiliary_object_tokens", False))
++        auxiliary_outputs = []
++        auxiliary_kwargs = {"return_intermediate": True} if export_auxiliary else {}
+ 
+         if is_interactive:
+             """
+@@ -766,12 +772,7 @@ class VideoTrackingMultiplex(nn.Module):
+             image_pe = self._maybe_clone(
+                 self.interactive_sam_prompt_encoder.get_dense_pe()
+             )
+-            (
+-                low_res_multimasks,
+-                ious,
+-                sam_output_tokens,
+-                object_score_logits,
+-            ) = self.interactive_sam_mask_decoder(
++            decoder_output = self.interactive_sam_mask_decoder(
+                 image_embeddings=backbone_features,
+                 image_pe=image_pe,
+                 sparse_prompt_embeddings=sparse_embeddings,
+@@ -779,7 +780,11 @@ class VideoTrackingMultiplex(nn.Module):
+                 multimask_output=multimask_output,
+                 repeat_image=True,
+                 high_res_features=interactive_high_res_features,
++                **auxiliary_kwargs,
+             )
++            low_res_multimasks, ious, sam_output_tokens, object_score_logits = decoder_output[:4]
++            if export_auxiliary:
++                auxiliary_outputs = decoder_output[4]
+ 
+         else:
+             """
+@@ -810,6 +815,7 @@ class VideoTrackingMultiplex(nn.Module):
+                 high_res_features=propagation_high_res_features,
+                 multimask_output=multimask_output,
+                 extra_per_object_embeddings=output_merged_embed,
++                **auxiliary_kwargs,
+             )
+             low_res_multimasks = out["masks"]  # [B, M, 3/1, H*4, W*4]
+             ious = out["iou_pred"]  # [B, M, 3/1]
+@@ -820,6 +826,9 @@ class VideoTrackingMultiplex(nn.Module):
+             ious = multiplex_state.demux(ious)
+             object_score_logits = multiplex_state.demux(object_score_logits)
+             sam_output_tokens = multiplex_state.demux(sam_output_tokens)
++            if export_auxiliary:
++                auxiliary_outputs = [dict(sam_tokens_out=multiplex_state.demux(stage["sam_tokens_out"]),
++                    object_score_logits=multiplex_state.demux(stage["object_score_logits"])) for stage in out["aux_outputs"]]
+ 
+         """
+         The interactive and the propagation paths converge here
+@@ -922,6 +931,15 @@ class VideoTrackingMultiplex(nn.Module):
+             # mask or memory path.
+             "sam_output_token": sam_output_token,
+         }
++        if export_auxiliary:
++            outputs["aux_object_outputs"] = []
++            for stage in auxiliary_outputs:
++                candidates = stage["sam_tokens_out"]
++                selected = candidates[:, 0]
++                if multimask_output and (not self.decode_mask_with_shared_tokens or is_interactive) and candidates.size(1) > 1:
++                    selected = candidates[batch_inds, best_iou_inds]
++                outputs["aux_object_outputs"].append(dict(sam_output_token=selected,
++                    object_score_logits=stage["object_score_logits"]))
+         if self.use_obj_ptrs_in_encoder:
+             outputs["obj_ptr"] = obj_ptr  # [num_objects, C], in data space
+         return outputs
+@@ -1337,6 +1355,10 @@ class VideoTrackingMultiplex(nn.Module):
+             # Retrieve the memories encoded with the maskmem backbone
+             # to_cat_prompt, to_cat_prompt_mask, to_cat_prompt_pos_embed = [], [], []
+             to_cat_prompt, to_cat_prompt_pos_embed = [], []
++            # Optional external per-patch observations follow the native selector.
++            # Neither persistent visual memory nor object pointers are widened.
++            depth_reader = getattr(self, "_memory_depth_reader", None)
++            to_cat_depth = []
+             if self.save_image_features:
+                 to_cat_image_feat, to_cat_image_pos_embed = [], []
+             # Add conditioning frames's output first (all cond frames have t_pos=0 for
+@@ -1411,7 +1433,7 @@ class VideoTrackingMultiplex(nn.Module):
+                     continue
+                 # "maskmem_features" might have been offloaded to CPU in demo use cases,
+                 # so we load it back to GPU (it's a no-op if it's already on GPU).
+-                feats = feats.cuda(non_blocking=True)
++                feats = feats.to(device=device, non_blocking=True)
+                 if feats.dim() == 5:
+                     feats = multiplex_state.demux(feats).contiguous()
+                     prev["maskmem_features"] = (
+@@ -1422,6 +1444,8 @@ class VideoTrackingMultiplex(nn.Module):
+                     continue
+ 
+                 to_cat_prompt.append(feats.flatten(2).permute(2, 0, 1))
++                if depth_reader is not None:
++                    to_cat_depth.append(depth_reader(prev, feats))
+                 # to_cat_prompt_mask.append(None)
+                 # Spatial positional encoding (it might have been offloaded to CPU in eval)
+                 maskmem_pos_list = prev.get("maskmem_pos_enc")
+@@ -1430,7 +1454,7 @@ class VideoTrackingMultiplex(nn.Module):
+                 maskmem_enc = maskmem_pos_list[-1]
+                 if maskmem_enc is None:
+                     continue
+-                maskmem_enc = maskmem_enc.cuda(non_blocking=True)
++                maskmem_enc = maskmem_enc.to(device=device, non_blocking=True)
+                 if maskmem_enc.dim() == 5:
+                     maskmem_enc = multiplex_state.demux(maskmem_enc).contiguous()
+                     prev["maskmem_pos_enc"][-1] = (
+@@ -1455,8 +1479,8 @@ class VideoTrackingMultiplex(nn.Module):
+ 
+                 if self.save_image_features:
+                     # image features are in (HW)BC
+-                    image_feat = prev["image_features"].cuda()
+-                    image_pos_embed = prev["image_pos_enc"].cuda() + tpos_enc
++                    image_feat = prev["image_features"].to(device=device)
++                    image_pos_embed = prev["image_pos_enc"].to(device=device) + tpos_enc
+                     to_cat_image_feat.append(image_feat)
+                     to_cat_image_pos_embed.append(image_pos_embed)
+ 
+@@ -1560,6 +1584,8 @@ class VideoTrackingMultiplex(nn.Module):
+                         )
+ 
+                         to_cat_prompt.append(obj_ptrs)
++                        if depth_reader is not None:
++                            to_cat_depth.append(obj_ptrs.new_zeros(*obj_ptrs.shape[:-1], 1))
+                         to_cat_prompt_pos_embed.append(obj_pos)
+                         # number of object pointer tokens for the encoder
+                         num_obj_ptr_tokens = obj_ptrs.shape[0]
+@@ -1583,6 +1609,8 @@ class VideoTrackingMultiplex(nn.Module):
+             return pix_feat
+ 
+         prompt = torch.cat(to_cat_prompt, dim=0)
++        if depth_reader is not None:
++            prompt = torch.cat((prompt, torch.cat(to_cat_depth, dim=0)), dim=-1)
+         prompt_mask = None  # For now, we always masks are zeros anyways
+         prompt_pos_embed = torch.cat(to_cat_prompt_pos_embed, dim=0)
+ 
+@@ -2426,6 +2454,8 @@ class VideoTrackingMultiplex(nn.Module):
+         current_out["object_score_logits"] = object_score_logits
+         if sam_output_token is not None:
+             current_out["sam_output_token"] = sam_output_token
++        if "aux_object_outputs" in sam_outputs:
++            current_out["aux_object_outputs"] = sam_outputs["aux_object_outputs"]
+ 
+         # Finally run the memory encoder on the predicted mask to encode
+         # it into a new memory feature (that can be used in future frames)
+diff --git a/sam3/model/vitdet.py b/sam3/model/vitdet.py
+index 1a98023..c43d5cc 100644
+--- a/sam3/model/vitdet.py
++++ b/sam3/model/vitdet.py
+@@ -68,11 +68,15 @@ class Mlp(nn.Module):
+         self.drop2 = nn.Dropout(drop_probs[1])
+ 
+     def forward(self, x):
+-        # The fused inference operation has no autograd implementation.
+-        x = self.act(self.fc1(x)) if torch.is_grad_enabled() else addmm_act(type(self.act), self.fc1, x)
++        if torch.is_grad_enabled():
++            # Training: standard path (addmm_act requires grad disabled)
++            x = self.fc1(x)
++            x = self.act(x)
++        else:
++            x = addmm_act(type(self.act), self.fc1, x)
+         x = self.drop1(x)
+         x = self.norm(x)
+-        x = self.fc2(x)
++        x = self.fc2(x.to(self.fc2.weight.dtype))
+         x = self.drop2(x)
+         return x
+ 
+@@ -933,10 +937,20 @@ class ViT(nn.Module):
+         self.apply(self._init_weights)
+ 
+         if compile_mode is not None:
+-            self.forward = torch.compile(
++            # Only compile for training mode, skip compile for eval to avoid
++            # long compilation time during validation
++            self._forward_uncompiled = self.forward
++            self._forward_compiled = torch.compile(
+                 self.forward, mode=compile_mode, fullgraph=True
+             )
+-            if self.use_act_checkpoint and self.training:
++            # Override forward to dispatch based on training mode
++            def _dispatch_forward(x):
++                if self.training:
++                    return self._forward_compiled(x)
++                else:
++                    return self._forward_uncompiled(x)
++            self.forward = _dispatch_forward
++            if self.use_act_checkpoint:
+                 torch._dynamo.config.optimize_ddp = False
+ 
+     def _init_weights(self, m: nn.Module) -> None:
+diff --git a/sam3/model_builder.py b/sam3/model_builder.py
+index a5dea87..7df3ffd 100644
+--- a/sam3/model_builder.py
++++ b/sam3/model_builder.py
+@@ -63,6 +63,25 @@ def _setup_tf32() -> None:
+ _setup_tf32()
+ 
+ 
++_ACT_CKPT_PRINTED = False
++
++def _get_use_act_checkpoint() -> bool:
++    """Get activation checkpointing setting from environment variable.
++
++    Set SAM3_DISABLE_ACT_CKPT=1 to disable activation checkpointing.
++    This will use more GPU memory but speed up backward pass.
++    """
++    global _ACT_CKPT_PRINTED
++    disable = os.environ.get("SAM3_DISABLE_ACT_CKPT", "0") == "1"
++    if not _ACT_CKPT_PRINTED:
++        if disable:
++            print("[SAM3] Activation checkpointing DISABLED (SAM3_DISABLE_ACT_CKPT=1)")
++        else:
++            print("[SAM3] Activation checkpointing ENABLED (default)")
++        _ACT_CKPT_PRINTED = True
++    return not disable
++
++
+ def _create_position_encoding(precompute_resolution=None):
+     """Create position encoding for visual backbone."""
+     return PositionEmbeddingSine(
+@@ -103,11 +122,17 @@ def _create_vit_backbone(compile_mode=None, use_fa3=False, use_rope_real=False):
+         compile_mode=compile_mode,
+         use_fa3=use_fa3,
+         use_rope_real=use_rope_real,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+     )
+ 
+ 
+ def _create_vit_neck(position_encoding, vit_backbone, enable_inst_interactivity=False):
+-    """Create ViT neck for feature pyramid."""
++    """Create ViT neck for feature pyramid.
++
++    Keep 4 scales to match encoder/decoder expectations (3 levels after scalp=1).
++    SAM3.1 ckpt only has convs.0-2 weights; convs.3 uses random init but is
++    discarded by scalp=1, so this is safe for both SAM3 and SAM3.1 checkpoints.
++    """
+     return Sam3DualViTDetNeck(
+         position_encoding=position_encoding,
+         d_model=256,
+@@ -122,7 +147,7 @@ def _create_vl_backbone(vit_neck, text_encoder):
+     return SAM3VLBackbone(visual=vit_neck, text=text_encoder, scalp=1)
+ 
+ 
+-def _create_transformer_encoder(use_fa3=False) -> TransformerEncoderFusion:
++def _create_transformer_encoder(compile_mode=None, use_fa3=False) -> TransformerEncoderFusion:
+     """Create transformer encoder with its layer."""
+     encoder_layer = TransformerEncoderLayer(
+         activation="relu",
+@@ -155,14 +180,15 @@ def _create_transformer_encoder(use_fa3=False) -> TransformerEncoderFusion:
+         d_model=256,
+         num_feature_levels=1,
+         frozen=False,
+-        use_act_checkpoint=True,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+         add_pooled_text_to_img_feat=False,
+         pool_text_with_mask=True,
++        compile_mode=compile_mode,
+     )
+     return encoder
+ 
+ 
+-def _create_transformer_decoder(use_fa3=False) -> TransformerDecoder:
++def _create_transformer_decoder(compile_mode=None, use_fa3=False) -> TransformerDecoder:
+     """Create transformer decoder with its layer."""
+     decoder_layer = TransformerDecoderLayer(
+         activation="relu",
+@@ -194,8 +220,9 @@ def _create_transformer_decoder(use_fa3=False) -> TransformerDecoder:
+         dac_use_selfatt_ln=True,
+         resolution=1008,
+         stride=14,
+-        use_act_checkpoint=True,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+         presence_token=True,
++        compile_mode=compile_mode,
+     )
+     return decoder
+ 
+@@ -292,7 +319,7 @@ def _create_geometry_encoder():
+         d_model=256,
+         num_layers=3,
+         layer=geo_layer,
+-        use_act_ckpt=True,
++        use_act_ckpt=_get_use_act_checkpoint(),
+         add_cls=True,
+         add_post_encode_proj=True,
+     )
+@@ -498,7 +525,13 @@ def build_tracker(
+ 
+ 
+ def _create_text_encoder(bpe_path: str) -> VETextEncoder:
+-    """Create SAM3 text encoder."""
++    """Create SAM3 text encoder.
++
++    Text encoder act_ckpt hardcoded False: negative sampling changes
++    the text batch size per step, causing checkpoint recompute shape
++    mismatch. Text encoder memory is small so disabling has minimal impact.
++    All other modules (ViT, encoder, decoder, geometry) keep act_ckpt=True.
++    """
+     tokenizer = SimpleTokenizer(bpe_path=bpe_path)
+     return VETextEncoder(
+         tokenizer=tokenizer,
+@@ -506,6 +539,7 @@ def _create_text_encoder(bpe_path: str) -> VETextEncoder:
+         width=1024,
+         heads=16,
+         layers=24,
++        use_act_checkpoint=False,
+     )
+ 
+ 
+@@ -527,11 +561,11 @@ def _create_vision_backbone(
+ 
+ 
+ def _create_sam3_transformer(
+-    has_presence_token: bool = True, use_fa3: bool = False
++    has_presence_token: bool = True, compile_mode=None, use_fa3: bool = False
+ ) -> TransformerWrapper:
+     """Create SAM3 transformer encoder and decoder."""
+-    encoder: TransformerEncoderFusion = _create_transformer_encoder(use_fa3=use_fa3)
+-    decoder: TransformerDecoder = _create_transformer_decoder(use_fa3=use_fa3)
++    encoder: TransformerEncoderFusion = _create_transformer_encoder(compile_mode=compile_mode, use_fa3=use_fa3)
++    decoder: TransformerDecoder = _create_transformer_decoder(compile_mode=compile_mode, use_fa3=use_fa3)
+ 
+     return TransformerWrapper(encoder=encoder, decoder=decoder, d_model=256)
+ 
+@@ -542,9 +576,14 @@ def _load_checkpoint(model, checkpoint_path):
+         ckpt = torch.load(f, map_location="cpu", weights_only=True)
+     if "model" in ckpt and isinstance(ckpt["model"], dict):
+         ckpt = ckpt["model"]
+-    sam3_image_ckpt = {
+-        k.replace("detector.", ""): v for k, v in ckpt.items() if "detector" in k
+-    }
++    sam3_image_ckpt = {}
++    for k, v in ckpt.items():
++        if "detector" not in k:
++            continue
++        new_k = k.replace("detector.", "")
++        # SAM3.1 renames sam2_convs -> interactive_convs; map back for DualViTDetNeck
++        new_k = new_k.replace("interactive_convs", "sam2_convs")
++        sam3_image_ckpt[new_k] = v
+     if model.inst_interactive_predictor is not None:
+         sam3_image_ckpt.update(
+             {
+@@ -613,14 +652,17 @@ def build_sam3_image_model(
+     backbone = _create_vl_backbone(vision_encoder, text_encoder)
+ 
+     # Create transformer components
+-    transformer = _create_sam3_transformer()
++    # NOTE: Do NOT compile encoder/decoder - they have dynamic shapes that cause errors
++    # Only ViT backbone is compiled (via vision_encoder above)
++    transformer = _create_sam3_transformer(compile_mode=None)
+ 
+     # Create dot product scoring
+     dot_prod_scoring = _create_dot_product_scoring()
+ 
+     # Create segmentation head if enabled
++    # NOTE: Do NOT compile segmentation head - may have dynamic shapes
+     segmentation_head = (
+-        _create_segmentation_head(compile_mode=compile_mode)
++        _create_segmentation_head(compile_mode=None)
+         if enable_segmentation
+         else None
+     )
+diff --git a/sam3/sam/mask_decoder.py b/sam3/sam/mask_decoder.py
+index 3e1bbd2..b483d85 100644
+--- a/sam3/sam/mask_decoder.py
++++ b/sam3/sam/mask_decoder.py
+@@ -115,6 +115,7 @@ class MaskDecoder(nn.Module):
+         multimask_output: bool,
+         repeat_image: bool,
+         high_res_features: Optional[List[torch.Tensor]] = None,
++        return_intermediate: bool = False,
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         """
+         Predict masks given image and prompt embeddings.
+@@ -132,14 +133,16 @@ class MaskDecoder(nn.Module):
+           torch.Tensor: batched predictions of mask quality
+           torch.Tensor: batched SAM token for mask output
+         """
+-        masks, iou_pred, mask_tokens_out, object_score_logits = self.predict_masks(
++        prediction = self.predict_masks(
+             image_embeddings=image_embeddings,
+             image_pe=image_pe,
+             sparse_prompt_embeddings=sparse_prompt_embeddings,
+             dense_prompt_embeddings=dense_prompt_embeddings,
+             repeat_image=repeat_image,
+             high_res_features=high_res_features,
++            return_intermediate=return_intermediate,
+         )
++        masks, iou_pred, mask_tokens_out, object_score_logits = prediction[:4]
+ 
+         # Select the correct mask or masks for output
+         if multimask_output:
+@@ -162,7 +165,13 @@ class MaskDecoder(nn.Module):
+             sam_tokens_out = mask_tokens_out[:, 0:1]  # [b, 1, c] shape
+ 
+         # Prepare output
+-        return masks, iou_pred, sam_tokens_out, object_score_logits
++        result = (masks, iou_pred, sam_tokens_out, object_score_logits)
++        if return_intermediate:
++            for stage in prediction[4]:
++                candidates = stage.pop("mask_tokens_out")
++                stage["sam_tokens_out"] = candidates[:, 1:] if multimask_output and self.use_multimask_token_for_obj_ptr else candidates[:, 0:1]
++            return (*result, prediction[4])
++        return result
+ 
+     def predict_masks(
+         self,
+@@ -172,6 +181,7 @@ class MaskDecoder(nn.Module):
+         dense_prompt_embeddings: torch.Tensor,
+         repeat_image: bool,
+         high_res_features: Optional[List[torch.Tensor]] = None,
++        return_intermediate: bool = False,
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         """Predicts masks. See 'forward' for more details."""
+         # Concatenate output tokens
+@@ -209,7 +219,11 @@ class MaskDecoder(nn.Module):
+         b, c, h, w = src.shape
+ 
+         # Run the transformer
+-        hs, src = self.transformer(src, pos_src, tokens)
++        stages = []
++        if return_intermediate:
++            hs, src, stages = self.transformer(src, pos_src, tokens, return_intermediate=True)
++        else:
++            hs, src = self.transformer(src, pos_src, tokens)
+         iou_token_out = hs[:, s, :]
+         mask_tokens_out = hs[:, s + 1 : (s + 1 + self.num_mask_tokens), :]
+ 
+@@ -241,7 +255,13 @@ class MaskDecoder(nn.Module):
+             # Obj scores logits - default to 10.0, i.e. assuming the object is present, sigmoid(10)=1
+             object_score_logits = 10.0 * iou_pred.new_ones(iou_pred.shape[0], 1)
+ 
+-        return masks, iou_pred, mask_tokens_out, object_score_logits
++        result = (masks, iou_pred, mask_tokens_out, object_score_logits)
++        if return_intermediate:
++            auxiliary = [dict(mask_tokens_out=stage[:, s+1:s+1+self.num_mask_tokens],
++                              object_score_logits=self.pred_obj_score_head(stage[:, 0]) if self.pred_obj_scores else
++                              torch.ones_like(object_score_logits)*10) for stage in stages[:-1]]
++            return (*result, auxiliary)
++        return result
+ 
+     def _get_stability_scores(self, mask_logits):
+         """
+diff --git a/sam3/sam/transformer.py b/sam3/sam/transformer.py
+index 6716c54..2430e62 100644
+--- a/sam3/sam/transformer.py
++++ b/sam3/sam/transformer.py
+@@ -65,7 +65,8 @@ class TwoWayTransformer(nn.Module):
+         image_embedding: Tensor,
+         image_pe: Tensor,
+         point_embedding: Tensor,
+-    ) -> Tuple[Tensor, Tensor]:
++        return_intermediate: bool = False,
++    ):
+         """
+         Args:
+           image_embedding (torch.Tensor): image to attend to. Should be shape
+@@ -89,6 +90,7 @@ class TwoWayTransformer(nn.Module):
+         keys = image_embedding
+ 
+         # Apply transformer blocks and final layernorm
++        intermediate = []
+         for layer in self.layers:
+             queries, keys = layer(
+                 queries=queries,
+@@ -97,6 +99,9 @@ class TwoWayTransformer(nn.Module):
+                 key_pe=image_pe,
+             )
+ 
++            if return_intermediate:
++                intermediate.append(queries)
++
+         # Apply the final attention layer from the points to the image
+         q = queries + point_embedding
+         k = keys + image_pe
+@@ -104,6 +109,10 @@ class TwoWayTransformer(nn.Module):
+         queries = queries + attn_out
+         queries = self.norm_final_attn(queries)
+ 
++        if return_intermediate:
++            # The final stage includes the existing final attention and norm.
++            # Do not supervise the pre-final-attention state a second time.
++            return queries, keys, intermediate[:-1] + [queries]
+         return queries, keys
+ 
+ 
+diff --git a/sam3/train/loss/loss_fns.py b/sam3/train/loss/loss_fns.py
+index ca8e348..c6e11e1 100644
+--- a/sam3/train/loss/loss_fns.py
++++ b/sam3/train/loss/loss_fns.py
+@@ -391,10 +391,17 @@ class IABCEMdetr(LossWithWeights):
+         ):
+             loss_bce = loss_bce * self.pad_scale_pos
+         # Negatives
+-        loss_bce = loss_bce + F.binary_cross_entropy_with_logits(
++        loss_neg = F.binary_cross_entropy_with_logits(
+             src_logits, target_classes, reduction="none"
+         ) * (1 - target_classes) * (prob**self.gamma)
+ 
++        # Suppress negative loss for predictions overlapping ignore boxes
++        if "ignore_neg_mask" in targets:
++            neg_suppress = targets["ignore_neg_mask"]  # (B, S)
++            loss_neg = loss_neg * (1 - neg_suppress)
++
++        loss_bce = loss_bce + loss_neg
++
+         # Optionally, not applying IABCEMdetr loss to detection queries in video.
+         is_video_grounding = outputs.get("is_video_grounding_batch", False)
+         if is_video_grounding and not self.apply_loss_to_det_queries_in_video_grounding:
+@@ -432,6 +439,7 @@ class IABCEMdetr(LossWithWeights):
+                     num_boxes=bs,
+                     alpha=self.presence_alpha,
+                     gamma=self.presence_gamma,
++                    triton=False,  # triton kernel unstable with gamma=0 + bf16
+                 )
+                 pred = (presence_logits.sigmoid() > 0.5).float()
+                 presence_dec_acc = (pred == keep_loss).float().mean()
+@@ -552,14 +560,11 @@ class Boxes(LossWithWeights):
+             else targets["boxes_xyxy"][indices[2]]
+         )
+ 
+-        loss_bbox = F.l1_loss(src_boxes, target_boxes, reduction="none")
+-
++        loss_bbox, loss_giou = box_ops.matched_box_regression_terms(
++            src_boxes, target_boxes, src_boxes_xyxy, target_boxes_giou
++        )
+         losses = {}
+         losses["loss_bbox"] = loss_bbox.sum() / num_boxes
+-
+-        loss_giou = 1 - box_ops.fast_diag_generalized_box_iou(
+-            src_boxes_xyxy, target_boxes_giou
+-        )
+         losses["loss_giou"] = loss_giou.sum() / num_boxes
+         return losses
+ 
+diff --git a/sam3/train/matcher.py b/sam3/train/matcher.py
+index d3e323e..adbbd60 100644
+--- a/sam3/train/matcher.py
++++ b/sam3/train/matcher.py
+@@ -612,6 +612,10 @@ class BinaryHungarianMatcherV2(nn.Module):
+             C = torch.where(out_is_valid[:, :, None], C, 1e9)
+         if target_is_valid_padded is not None:
+             C = torch.where(target_is_valid_padded[:, None, :], C, 1e9)
++        # Guard against NaN/Inf from numerical edge cases (e.g. zero-area
++        # boxes in GIoU, log(0) in focal cost). Assign high cost so these
++        # entries are never matched by the Hungarian algorithm.
++        C = torch.nan_to_num(C, nan=1e9, posinf=1e9, neginf=-1e9)
+         C = C.cpu().numpy()
+         costs = [C[i, :, :s] for i, s in enumerate(num_boxes.tolist())]
+         return_tgt_indices = (
+diff --git a/training/model/box_tracking/modules.py b/training/model/box_tracking/modules.py
+index a0b7d2c..b59689d 100644
+--- a/training/model/box_tracking/modules.py
++++ b/training/model/box_tracking/modules.py
+@@ -30,14 +30,19 @@ class MultiplexBoxDecoder(nn.Module):
+         # head has never been trained to rank box quality.
+         self.hypothesis_mode = "quality"
+ 
+-    def forward(self, features, image_pe, slot_embeddings, reference_boxes=None):
++    def forward(self, features, image_pe, slot_embeddings, reference_boxes=None, return_intermediate=False):
+         b = features.shape[0]
+         m = self.multiplex_count
+         objects = self.object_tokens.weight.reshape(1, m, self.tokens_per_object, -1)
+         objects = objects + slot_embeddings.unsqueeze(2)
+         attributes = torch.cat((self.obj_score_token.weight, self.iou_token.weight), 0)
+         tokens = torch.cat((attributes.unsqueeze(0).expand(b, -1, -1), objects.flatten(1, 2)), 1)
+-        hs, _ = self.transformer(features, image_pe.expand(b, -1, -1, -1), tokens)
++        stages = []
++        if return_intermediate:
++            hs, _, stages = self.transformer(features, image_pe.expand(b, -1, -1, -1),
++                                              tokens, return_intermediate=True)
++        else:
++            hs, _ = self.transformer(features, image_pe.expand(b, -1, -1, -1), tokens)
+         # Released propagation path selects the best predicted-IoU hypothesis token.
+         candidates = hs[:, 2*m:].reshape(b, m, self.tokens_per_object, -1)
+         quality_scores = self.quality_head(hs[:, m:2*m]).reshape(b, m, self.tokens_per_object)
+@@ -58,9 +63,20 @@ class MultiplexBoxDecoder(nn.Module):
+             best = torch.full((b, m), index, device=hs.device, dtype=torch.long)
+             object_tokens = candidates[:, :, index]
+         boxes = self._predict_boxes(object_tokens, reference_boxes)
+-        return dict(boxes=boxes, tokens=object_tokens,
++        result = dict(boxes=boxes, tokens=object_tokens,
+                     quality_scores=quality_scores, selected_hypothesis=best,
+                     object_score_logits=self.presence_head(hs[:, :m]))
++        if return_intermediate:
++            result['aux_outputs'] = []
++            for stage in stages[:-1]:
++                candidates = stage[:, 2*m:].reshape(b, m, self.tokens_per_object, -1)
++                selected = (candidates.mean(2) if self.hypothesis_mode == 'mean' else
++                            candidates.gather(2, best[..., None, None].expand(
++                                b, m, 1, candidates.shape[-1])).squeeze(2))
++                result['aux_outputs'].append(dict(tokens=selected,
++                    boxes=self._predict_boxes(selected, reference_boxes),
++                    object_score_logits=self.presence_head(stage[:, :m])))
++        return result
+ 
+ 
+     def _predict_boxes(self, object_tokens, reference_boxes=None):
+diff --git a/training/model/box_tracking/tracker.py b/training/model/box_tracking/tracker.py
+index faa7b2c..900bfeb 100644
+--- a/training/model/box_tracking/tracker.py
++++ b/training/model/box_tracking/tracker.py
+@@ -148,7 +148,7 @@ class MultiplexBoxTracker(nn.Module):
+         return boxes.float().clamp(0., 1.) if getattr(self, 'clip_boxes', False) else boxes
+ 
+     def step_features(self, image, pos, state, initial_boxes=None, memory_boxes=None,
+-                      memory_presence=None):
++                      memory_presence=None, return_intermediate=False):
+         """One recurrent step. memory_* overrides are training-only warm-up inputs."""
+         mux = state.mux
+         first = state.frame_idx == 0
+@@ -169,6 +169,7 @@ class MultiplexBoxTracker(nn.Module):
+             initial_memory, _ = self.memory_encoder(image, self._mux_boxes(mux, initial_boxes), valid, valid, valid)
+             features = features + initial_memory
+         pe = self.image_pe_layer(image.shape[-2:]).unsqueeze(0).to(features.dtype)
++        decoder_kwargs = {"return_intermediate": True} if return_intermediate else {}
+         if self.box_variant == "detector_rect_v3":
+             from sam3.model.box_ops import box_xyxy_to_cxcywh
+             if first:
+@@ -176,9 +177,9 @@ class MultiplexBoxTracker(nn.Module):
+             refs = self._mux_boxes(mux, state.reference_boxes)
+             # Padded slots use a neutral anchor, never a valid target/reference.
+             refs = refs*valid[..., None]+.5*(1-valid[..., None])
+-            out = self.decoder(features, pe, extra, reference_boxes=refs)
++            out = self.decoder(features, pe, extra, reference_boxes=refs, **decoder_kwargs)
+         else:
+-            out = self.decoder(features, pe, extra)
++            out = self.decoder(features, pe, extra, **decoder_kwargs)
+         with torch.autocast(image.device.type, enabled=False):
+             boxes = mux.demux(out['boxes'].float())
+         boxes = self._maybe_clip_boxes(boxes)
+@@ -216,8 +217,14 @@ class MultiplexBoxTracker(nn.Module):
+         if len(state.entries) > keep:
+             state.entries = state.entries[:1] + state.entries[-(keep-1):]
+         state.frame_idx += 1
+-        return dict(boxes=boxes, object_score_logits=logits, memory=memory, obj_ptr=ptr,
+-                    is_initial=first)
++        result = dict(boxes=boxes, object_score_logits=logits, memory=memory, obj_ptr=ptr,
++                      is_initial=first, queries=mux.demux(out['tokens'].float()))
++        if return_intermediate:
++            result['aux_outputs'] = [dict(boxes=self._maybe_clip_boxes(mux.demux(stage['boxes'].float())),
++                queries=mux.demux(stage['tokens'].float()),
++                object_score_logits=mux.demux(stage['object_score_logits'].float()))
++                for stage in out['aux_outputs']]
++        return result
+ 
+     @torch.no_grad()
+     def track(self, images, initial_boxes, object_ids=None):
+diff --git a/training/model/sam3_multiplex_train.py b/training/model/sam3_multiplex_train.py
+index 567188a..bb66595 100644
+--- a/training/model/sam3_multiplex_train.py
++++ b/training/model/sam3_multiplex_train.py
+@@ -758,6 +758,7 @@ def _build_multiplex_tri_backbone(
+     use_rope_real: bool = False,
+ ):
+     """TriHead vision backbone — resolution-aware version of _create_multiplex_tri_backbone."""
++    from sam3.model_builder import _get_use_act_checkpoint
+     position_encoding = PositionEmbeddingSine(
+         num_pos_feats=256,
+         normalize=True,
+@@ -792,6 +793,7 @@ def _build_multiplex_tri_backbone(
+         compile_mode=compile_mode,
+         use_fa3=use_fa3,
+         use_rope_real=use_rope_real,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+     )
+     tri_neck = Sam3TriViTDetNeck(
+         trunk=vit_backbone,

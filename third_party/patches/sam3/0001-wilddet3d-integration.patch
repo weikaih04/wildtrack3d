@@ -1,0 +1,340 @@
+diff --git a/sam3/model/decoder.py b/sam3/model/decoder.py
+index 098e2a3ac7b067189031dd8a2a4c4b3da849fe72..33f33ee8cf4c3a41603fb1e33d2c373308d7ded8 100644
+--- a/sam3/model/decoder.py
++++ b/sam3/model/decoder.py
+@@ -75,8 +75,8 @@ class TransformerDecoderLayer(nn.Module):
+     def forward_ffn(self, tgt):
+         with torch.amp.autocast(device_type="cuda", enabled=False):
+             tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
+-        tgt = tgt + self.dropout4(tgt2)
+-        tgt = self.norm3(tgt)
++            tgt = tgt.float() + self.dropout4(tgt2)
++            tgt = self.norm3(tgt)
+         return tgt
+ 
+     def forward(
+@@ -280,7 +280,8 @@ class TransformerDecoder(nn.Module):
+             if resolution is not None and stride is not None:
+                 feat_size = resolution // stride
+                 coords_h, coords_w = self._get_coords(
+-                    feat_size, feat_size, device="cuda"
++                    feat_size, feat_size,
++                    device="cuda" if torch.cuda.is_available() else "cpu",
+                 )
+                 self.compilable_cord_cache = (coords_h, coords_w)
+                 self.compilable_stored_size = (feat_size, feat_size)
+diff --git a/sam3/model/encoder.py b/sam3/model/encoder.py
+index d825df41f73841257093b50a086d1286bbf10487..c40ad777c70331d5a5ffce485cf9d3c04d4cc2ab 100644
+--- a/sam3/model/encoder.py
++++ b/sam3/model/encoder.py
+@@ -438,8 +438,9 @@ class TransformerEncoder(nn.Module):
+             layer_kwargs["tgt"] = output
+             layer_kwargs["tgt_key_padding_mask"] = key_padding_masks_flatten
+ 
+-            if self.training:
+-                assert self.use_act_checkpoint, "activation ckpt not enabled in encoder"
++            # Allow disabling activation checkpointing for profiling
++            # if self.training:
++            #     assert self.use_act_checkpoint, "activation ckpt not enabled in encoder"
+             if encoder_extra_kwargs is not None:
+                 layer_kwargs.update(encoder_extra_kwargs)
+             output = activation_ckpt_wrapper(layer)(
+diff --git a/sam3/model/model_misc.py b/sam3/model/model_misc.py
+index 6c01ab3483d5031b034996a423fdf49d4ce40e02..f3f25ed8bf46a5cd047f1226a610b27cbb530d48 100644
+--- a/sam3/model/model_misc.py
++++ b/sam3/model/model_misc.py
+@@ -29,12 +29,14 @@ except ImportError:
+ def inverse_sigmoid(x, eps=1e-3):
+     """
+     The inverse function for sigmoid activation function.
+-    Note: It might face numberical issues with fp16 small eps.
++    Compute in fp32 to avoid numerical issues with bf16/fp16.
+     """
++    input_dtype = x.dtype
++    x = x.float()
+     x = x.clamp(min=0, max=1)
+     x1 = x.clamp(min=eps)
+     x2 = (1 - x).clamp(min=eps)
+-    return torch.log(x1 / x2)
++    return torch.log(x1 / x2).to(input_dtype)
+ 
+ 
+ def get_sdpa_settings():
+diff --git a/sam3/model/sam3_image.py b/sam3/model/sam3_image.py
+index 937143239c7bf709c66c5f021efeff232d7c5d00..ecd5c00d6c73e5c332926dc84d416c42ba4c140d 100644
+--- a/sam3/model/sam3_image.py
++++ b/sam3/model/sam3_image.py
+@@ -312,6 +312,9 @@ class Sam3Image(torch.nn.Module):
+         num_o2m = hs.size(2) - num_o2o
+         assert num_o2m == (num_o2o if apply_dac else 0)
+         out["queries"] = hs[-1][:, :num_o2o]  # remove o2m queries if there are any
++        # Add O2M queries for 3D head (SAM3_3D extension)
++        if num_o2m > 0 and self.training:
++            out["queries_o2m"] = hs[-1][:, num_o2o:]
+         # score prediction
+         if self.use_dot_prod_scoring:
+             dot_prod_scoring_head = self.dot_prod_scoring
+diff --git a/sam3/model/vitdet.py b/sam3/model/vitdet.py
+index 1a980234ed2638fbbb059311608da568770978fc..c43d5cca73b60aa736f9259e4a1c5eb860a2b3b1 100644
+--- a/sam3/model/vitdet.py
++++ b/sam3/model/vitdet.py
+@@ -68,11 +68,15 @@ class Mlp(nn.Module):
+         self.drop2 = nn.Dropout(drop_probs[1])
+ 
+     def forward(self, x):
+-        # The fused inference operation has no autograd implementation.
+-        x = self.act(self.fc1(x)) if torch.is_grad_enabled() else addmm_act(type(self.act), self.fc1, x)
++        if torch.is_grad_enabled():
++            # Training: standard path (addmm_act requires grad disabled)
++            x = self.fc1(x)
++            x = self.act(x)
++        else:
++            x = addmm_act(type(self.act), self.fc1, x)
+         x = self.drop1(x)
+         x = self.norm(x)
+-        x = self.fc2(x)
++        x = self.fc2(x.to(self.fc2.weight.dtype))
+         x = self.drop2(x)
+         return x
+ 
+@@ -933,10 +937,20 @@ class ViT(nn.Module):
+         self.apply(self._init_weights)
+ 
+         if compile_mode is not None:
+-            self.forward = torch.compile(
++            # Only compile for training mode, skip compile for eval to avoid
++            # long compilation time during validation
++            self._forward_uncompiled = self.forward
++            self._forward_compiled = torch.compile(
+                 self.forward, mode=compile_mode, fullgraph=True
+             )
+-            if self.use_act_checkpoint and self.training:
++            # Override forward to dispatch based on training mode
++            def _dispatch_forward(x):
++                if self.training:
++                    return self._forward_compiled(x)
++                else:
++                    return self._forward_uncompiled(x)
++            self.forward = _dispatch_forward
++            if self.use_act_checkpoint:
+                 torch._dynamo.config.optimize_ddp = False
+ 
+     def _init_weights(self, m: nn.Module) -> None:
+diff --git a/sam3/model_builder.py b/sam3/model_builder.py
+index a5dea876d85a08a79243ef2415f406c9e1298729..7df3ffda8f69b963907ffdef2338d33b4d5d0b46 100644
+--- a/sam3/model_builder.py
++++ b/sam3/model_builder.py
+@@ -63,6 +63,25 @@ def _setup_tf32() -> None:
+ _setup_tf32()
+ 
+ 
++_ACT_CKPT_PRINTED = False
++
++def _get_use_act_checkpoint() -> bool:
++    """Get activation checkpointing setting from environment variable.
++
++    Set SAM3_DISABLE_ACT_CKPT=1 to disable activation checkpointing.
++    This will use more GPU memory but speed up backward pass.
++    """
++    global _ACT_CKPT_PRINTED
++    disable = os.environ.get("SAM3_DISABLE_ACT_CKPT", "0") == "1"
++    if not _ACT_CKPT_PRINTED:
++        if disable:
++            print("[SAM3] Activation checkpointing DISABLED (SAM3_DISABLE_ACT_CKPT=1)")
++        else:
++            print("[SAM3] Activation checkpointing ENABLED (default)")
++        _ACT_CKPT_PRINTED = True
++    return not disable
++
++
+ def _create_position_encoding(precompute_resolution=None):
+     """Create position encoding for visual backbone."""
+     return PositionEmbeddingSine(
+@@ -103,11 +122,17 @@ def _create_vit_backbone(compile_mode=None, use_fa3=False, use_rope_real=False):
+         compile_mode=compile_mode,
+         use_fa3=use_fa3,
+         use_rope_real=use_rope_real,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+     )
+ 
+ 
+ def _create_vit_neck(position_encoding, vit_backbone, enable_inst_interactivity=False):
+-    """Create ViT neck for feature pyramid."""
++    """Create ViT neck for feature pyramid.
++
++    Keep 4 scales to match encoder/decoder expectations (3 levels after scalp=1).
++    SAM3.1 ckpt only has convs.0-2 weights; convs.3 uses random init but is
++    discarded by scalp=1, so this is safe for both SAM3 and SAM3.1 checkpoints.
++    """
+     return Sam3DualViTDetNeck(
+         position_encoding=position_encoding,
+         d_model=256,
+@@ -122,7 +147,7 @@ def _create_vl_backbone(vit_neck, text_encoder):
+     return SAM3VLBackbone(visual=vit_neck, text=text_encoder, scalp=1)
+ 
+ 
+-def _create_transformer_encoder(use_fa3=False) -> TransformerEncoderFusion:
++def _create_transformer_encoder(compile_mode=None, use_fa3=False) -> TransformerEncoderFusion:
+     """Create transformer encoder with its layer."""
+     encoder_layer = TransformerEncoderLayer(
+         activation="relu",
+@@ -155,14 +180,15 @@ def _create_transformer_encoder(use_fa3=False) -> TransformerEncoderFusion:
+         d_model=256,
+         num_feature_levels=1,
+         frozen=False,
+-        use_act_checkpoint=True,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+         add_pooled_text_to_img_feat=False,
+         pool_text_with_mask=True,
++        compile_mode=compile_mode,
+     )
+     return encoder
+ 
+ 
+-def _create_transformer_decoder(use_fa3=False) -> TransformerDecoder:
++def _create_transformer_decoder(compile_mode=None, use_fa3=False) -> TransformerDecoder:
+     """Create transformer decoder with its layer."""
+     decoder_layer = TransformerDecoderLayer(
+         activation="relu",
+@@ -194,8 +220,9 @@ def _create_transformer_decoder(use_fa3=False) -> TransformerDecoder:
+         dac_use_selfatt_ln=True,
+         resolution=1008,
+         stride=14,
+-        use_act_checkpoint=True,
++        use_act_checkpoint=_get_use_act_checkpoint(),
+         presence_token=True,
++        compile_mode=compile_mode,
+     )
+     return decoder
+ 
+@@ -292,7 +319,7 @@ def _create_geometry_encoder():
+         d_model=256,
+         num_layers=3,
+         layer=geo_layer,
+-        use_act_ckpt=True,
++        use_act_ckpt=_get_use_act_checkpoint(),
+         add_cls=True,
+         add_post_encode_proj=True,
+     )
+@@ -498,7 +525,13 @@ def build_tracker(
+ 
+ 
+ def _create_text_encoder(bpe_path: str) -> VETextEncoder:
+-    """Create SAM3 text encoder."""
++    """Create SAM3 text encoder.
++
++    Text encoder act_ckpt hardcoded False: negative sampling changes
++    the text batch size per step, causing checkpoint recompute shape
++    mismatch. Text encoder memory is small so disabling has minimal impact.
++    All other modules (ViT, encoder, decoder, geometry) keep act_ckpt=True.
++    """
+     tokenizer = SimpleTokenizer(bpe_path=bpe_path)
+     return VETextEncoder(
+         tokenizer=tokenizer,
+@@ -506,6 +539,7 @@ def _create_text_encoder(bpe_path: str) -> VETextEncoder:
+         width=1024,
+         heads=16,
+         layers=24,
++        use_act_checkpoint=False,
+     )
+ 
+ 
+@@ -527,11 +561,11 @@ def _create_vision_backbone(
+ 
+ 
+ def _create_sam3_transformer(
+-    has_presence_token: bool = True, use_fa3: bool = False
++    has_presence_token: bool = True, compile_mode=None, use_fa3: bool = False
+ ) -> TransformerWrapper:
+     """Create SAM3 transformer encoder and decoder."""
+-    encoder: TransformerEncoderFusion = _create_transformer_encoder(use_fa3=use_fa3)
+-    decoder: TransformerDecoder = _create_transformer_decoder(use_fa3=use_fa3)
++    encoder: TransformerEncoderFusion = _create_transformer_encoder(compile_mode=compile_mode, use_fa3=use_fa3)
++    decoder: TransformerDecoder = _create_transformer_decoder(compile_mode=compile_mode, use_fa3=use_fa3)
+ 
+     return TransformerWrapper(encoder=encoder, decoder=decoder, d_model=256)
+ 
+@@ -542,9 +576,14 @@ def _load_checkpoint(model, checkpoint_path):
+         ckpt = torch.load(f, map_location="cpu", weights_only=True)
+     if "model" in ckpt and isinstance(ckpt["model"], dict):
+         ckpt = ckpt["model"]
+-    sam3_image_ckpt = {
+-        k.replace("detector.", ""): v for k, v in ckpt.items() if "detector" in k
+-    }
++    sam3_image_ckpt = {}
++    for k, v in ckpt.items():
++        if "detector" not in k:
++            continue
++        new_k = k.replace("detector.", "")
++        # SAM3.1 renames sam2_convs -> interactive_convs; map back for DualViTDetNeck
++        new_k = new_k.replace("interactive_convs", "sam2_convs")
++        sam3_image_ckpt[new_k] = v
+     if model.inst_interactive_predictor is not None:
+         sam3_image_ckpt.update(
+             {
+@@ -613,14 +652,17 @@ def build_sam3_image_model(
+     backbone = _create_vl_backbone(vision_encoder, text_encoder)
+ 
+     # Create transformer components
+-    transformer = _create_sam3_transformer()
++    # NOTE: Do NOT compile encoder/decoder - they have dynamic shapes that cause errors
++    # Only ViT backbone is compiled (via vision_encoder above)
++    transformer = _create_sam3_transformer(compile_mode=None)
+ 
+     # Create dot product scoring
+     dot_prod_scoring = _create_dot_product_scoring()
+ 
+     # Create segmentation head if enabled
++    # NOTE: Do NOT compile segmentation head - may have dynamic shapes
+     segmentation_head = (
+-        _create_segmentation_head(compile_mode=compile_mode)
++        _create_segmentation_head(compile_mode=None)
+         if enable_segmentation
+         else None
+     )
+diff --git a/sam3/train/loss/loss_fns.py b/sam3/train/loss/loss_fns.py
+index ca8e348544c86cdddf3c310b1daed5d663ee4651..ce7a677775ec446ee17c4eee0a8353dc4cc0bbf9 100644
+--- a/sam3/train/loss/loss_fns.py
++++ b/sam3/train/loss/loss_fns.py
+@@ -391,10 +391,17 @@ class IABCEMdetr(LossWithWeights):
+         ):
+             loss_bce = loss_bce * self.pad_scale_pos
+         # Negatives
+-        loss_bce = loss_bce + F.binary_cross_entropy_with_logits(
++        loss_neg = F.binary_cross_entropy_with_logits(
+             src_logits, target_classes, reduction="none"
+         ) * (1 - target_classes) * (prob**self.gamma)
+ 
++        # Suppress negative loss for predictions overlapping ignore boxes
++        if "ignore_neg_mask" in targets:
++            neg_suppress = targets["ignore_neg_mask"]  # (B, S)
++            loss_neg = loss_neg * (1 - neg_suppress)
++
++        loss_bce = loss_bce + loss_neg
++
+         # Optionally, not applying IABCEMdetr loss to detection queries in video.
+         is_video_grounding = outputs.get("is_video_grounding_batch", False)
+         if is_video_grounding and not self.apply_loss_to_det_queries_in_video_grounding:
+@@ -432,6 +439,7 @@ class IABCEMdetr(LossWithWeights):
+                     num_boxes=bs,
+                     alpha=self.presence_alpha,
+                     gamma=self.presence_gamma,
++                    triton=False,  # triton kernel unstable with gamma=0 + bf16
+                 )
+                 pred = (presence_logits.sigmoid() > 0.5).float()
+                 presence_dec_acc = (pred == keep_loss).float().mean()
+diff --git a/sam3/train/matcher.py b/sam3/train/matcher.py
+index d3e323e485c417822a390cbad2b50d1559aa1e7e..adbbd60ae6fba107c1a760df96b37f56949f6b85 100644
+--- a/sam3/train/matcher.py
++++ b/sam3/train/matcher.py
+@@ -612,6 +612,10 @@ class BinaryHungarianMatcherV2(nn.Module):
+             C = torch.where(out_is_valid[:, :, None], C, 1e9)
+         if target_is_valid_padded is not None:
+             C = torch.where(target_is_valid_padded[:, None, :], C, 1e9)
++        # Guard against NaN/Inf from numerical edge cases (e.g. zero-area
++        # boxes in GIoU, log(0) in focal cost). Assign high cost so these
++        # entries are never matched by the Hungarian algorithm.
++        C = torch.nan_to_num(C, nan=1e9, posinf=1e9, neginf=-1e9)
+         C = C.cpu().numpy()
+         costs = [C[i, :, :s] for i, s in enumerate(num_boxes.tolist())]
+         return_tgt_indices = (

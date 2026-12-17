@@ -1,0 +1,40 @@
+# Install torch and vis4d (--no-deps) first (README.md -> Installation), then:
+#   pip install -r requirements.txt -r requirements-video.txt
+
+numpy
+Pillow
+
+# Model dependencies
+einops
+timm
+transformers
+# PyPI's utils3d==0.1.0 is an unrelated stub package. The real one
+# (EasternJournalist/utils3d, exposes utils3d.pt.* / utils3d.np.*) only
+# ships from GitHub.
+utils3d @ git+https://github.com/EasternJournalist/utils3d.git
+huggingface_hub
+
+# third_party/sam3 transitive deps (sam3 is loaded via sys.path, not pip-installed)
+ftfy==6.1.1
+regex
+iopath>=0.1.10
+typing_extensions
+# sam3/model_builder.py still imports pkg_resources, which was removed from setuptools 80+
+setuptools<80
+
+# Depth backend
+opencv-python
+
+# Visualization
+matplotlib
+
+# Eval
+pycocotools
+pyquaternion
+scipy
+terminaltables
+ml_collections
+tqdm
+
+# Training data prep (Waymo v2 is parquet-backed; CA1M tar processing)
+pyarrow
